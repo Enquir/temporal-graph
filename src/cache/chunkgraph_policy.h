@@ -1,0 +1,66 @@
+#pragma once
+
+#include <string>
+#include <vector>
+#include <list>
+#include <mutex>
+#include <atomic>
+#include <unordered_map>
+#include "cache/cache_policy.h"
+#include "index/vertex_sparse_index.h"
+
+class ChunkGraphPolicy : public CachePolicy {
+public:
+    ChunkGraphPolicy(const std::unordered_map<int, double>& chunk_structural_hotness, 
+                     int total_chunks,
+                     double alpha = 0.5);
+
+    void on_round_begin() override;
+    void on_chunk_loaded(int chunk_id) override;
+    void on_chunk_hit(int chunk_id) override;
+    void on_chunk_evicted(int chunk_id) override;
+    int select_victim() override;
+    
+    void on_active_stats(int chunk_id, const std::vector<Edge>& active_edges) override;
+
+    long long diag_victim_select_us() const override {
+        return victim_select_us_.load(std::memory_order_relaxed);
+    }
+    void diag_reset_timers() override {
+        victim_select_us_.store(0, std::memory_order_relaxed);
+    }
+
+    static std::unordered_map<int, double> compute_structural_hotness(
+        const TemporalGraph& graph,
+        const VertexSparseIndex& v_index,
+        int total_chunks);
+
+    static void save_structural_hotness(
+        const std::unordered_map<int, double>& hs_map,
+        int total_chunks,
+        const std::string& path);
+
+    static std::unordered_map<int, double> load_structural_hotness(
+        const std::string& path,
+        int total_chunks);
+
+private:
+    double alpha_;
+    int total_chunks_;
+
+    std::vector<double> hs_vec_; 
+    std::vector<double> hd_vec_; 
+
+    std::list<int> fifo_queue_;
+    std::vector<std::list<int>::iterator> queue_pos_;
+    std::vector<char> in_cache_; 
+
+    double cached_total_hotness_ = 0.0;
+
+    std::atomic<long long> victim_select_us_{0};
+
+    inline double current_hotness_(int chunk_id) const {
+        return alpha_ * hs_vec_[chunk_id] + (1.0 - alpha_) * hd_vec_[chunk_id];
+    }
+    std::mutex mtx_;
+};

@@ -260,7 +260,7 @@ void StorageEngine::seal_buffer_() {
         return a < b;
     });
 
-    // Step 5: 按软性阈值切分 Chunk（不截断节点边界）
+    // Step 5: 切分 Chunk（小节点不截断，大节点基于"读取次数不增加"智能装填）
     int start_chunk_id = chunk_manager_.total_chunks();
     std::vector<std::vector<Edge>> chunks;
     std::vector<std::pair<int, VertexWindowRecord>> records;
@@ -268,29 +268,82 @@ void StorageEngine::seal_buffer_() {
     std::vector<Edge> current_chunk;
     int current_size = 0;
     int chunk_index  = 0;
+    const int C = config_.edges_per_chunk;
 
     for (int u : vertices) {
         const auto& edges = per_vertex[u];
         if (edges.empty()) continue;
 
-        if (!current_chunk.empty() &&
-            current_size + static_cast<int>(edges.size()) > config_.edges_per_chunk) {
-            chunks.push_back(std::move(current_chunk));
-            current_chunk.clear();
-            current_size = 0;
-            ++chunk_index;
+        int total_e = static_cast<int>(edges.size());
+
+        // 情况 A: 普通节点 (<= 4096)
+        // 维持原则：小节点不跨块。当前块塞不下就换新块，整块存入
+        if (total_e <= C) {
+            if (!current_chunk.empty() && current_size + total_e > C) {
+                chunks.push_back(std::move(current_chunk));
+                current_chunk.clear();
+                current_size = 0;
+                ++chunk_index;
+            }
+
+            VertexWindowRecord record{};
+            record.window_id  = next_window_id_;
+            record.chunk_id   = start_chunk_id + chunk_index;
+            record.offset     = current_size;
+            record.edge_count = total_e;
+            records.emplace_back(u, record);
+
+            current_chunk.insert(current_chunk.end(), edges.begin(), edges.end());
+            current_size += total_e;
+        } 
+        // 情况 B: 超大节点 (> 4096)
+        else {
+            if (!current_chunk.empty()) {
+                int R = C - current_size; // 旧块剩余空间
+
+                // 整数上取整计算两种方案的读取 Chunk 次数
+                int reads_fresh = (total_e + C - 1) / C;
+                int reads_fill  = 1 + ((total_e - R) + C - 1) / C;
+
+                // 如果利用旧块会导致读取次数增加，果断提前封存旧块！
+                if (reads_fill > reads_fresh) {
+                    chunks.push_back(std::move(current_chunk));
+                    current_chunk.clear();
+                    current_size = 0;
+                    ++chunk_index;
+                }
+            }
+
+            // 开始分片写入（无论是利用了旧块还是新开，逻辑统一且平滑）
+            int offset = 0;
+            while (offset < total_e) {
+                int space_left = C - current_size;
+                int count = std::min(space_left, total_e - offset);
+
+                VertexWindowRecord record{};
+                record.window_id  = next_window_id_;
+                record.chunk_id   = start_chunk_id + chunk_index;
+                record.offset     = current_size;
+                record.edge_count = count;
+                records.emplace_back(u, record);
+
+                current_chunk.insert(current_chunk.end(), 
+                                     edges.begin() + offset, 
+                                     edges.begin() + offset + count);
+                current_size += count;
+                offset += count;
+
+                // 只要当前 chunk 满了就封存
+                if (current_size == C) {
+                    chunks.push_back(std::move(current_chunk));
+                    current_chunk.clear();
+                    current_size = 0;
+                    ++chunk_index;
+                }
+            }
         }
-
-        VertexWindowRecord record{};
-        record.window_id  = next_window_id_;
-        record.chunk_id   = start_chunk_id + chunk_index;
-        record.offset     = current_size;
-        record.edge_count = static_cast<int>(edges.size());
-        records.emplace_back(u, record);
-
-        current_chunk.insert(current_chunk.end(), edges.begin(), edges.end());
-        current_size += static_cast<int>(edges.size());
     }
+
     if (!current_chunk.empty()) {
         chunks.push_back(std::move(current_chunk));
     }

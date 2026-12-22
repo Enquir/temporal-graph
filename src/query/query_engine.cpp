@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <climits>
 #include <iostream>
 #include <algorithm>
 #include <unordered_set>
@@ -86,15 +87,33 @@ std::vector<Edge> QueryEngine::get_next_active_edges(int u, long long t_current)
         }
     }
 
-    /*std::sort(result.begin(), result.end(), [](const Edge& a, const Edge& b) {
-        if (a.timestamp != b.timestamp) {
-            return a.timestamp < b.timestamp;
+    return result;
+}
+
+// 支持传入 t_max 进行时间窗口剪枝
+std::vector<Edge> QueryEngine::get_next_active_edges_bounded(int u, long long t_current, long long t_max) {
+    std::vector<Edge> result;
+    
+    // 核心剪枝：调用 vertex_index_.query(u, t_current, t_max)，
+    // 底层会直接通过 tw_directory_ 过滤掉所有不在 [t_current, t_max) 范围内的窗口！
+    const long long window_end = (t_max < LLONG_MAX) ? t_max + 1 : t_max;
+    auto records = vertex_index_.query(u, t_current, window_end, tw_directory_);
+    for (const auto& record : records) {
+        const auto& raw = chunk_manager_.read_chunk_raw(record.chunk_id);
+        int start = record.offset;
+        int end   = record.offset + record.edge_count;
+        if (end > static_cast<int>(raw.size())) {
+            end = static_cast<int>(raw.size());
         }
-        if (a.src != b.src) {
-            return a.src < b.src;
+        for (int i = start; i < end; ++i) {
+            const auto& d = raw[i];
+            if (d.is_deleted()) continue;
+            // 严格大于当前跳时间戳，且小于等于上界
+            if (d.timestamp() > t_current && d.timestamp() <= t_max) {
+                result.push_back(Edge{d.src, d.dst, d.timestamp()});
+            }
         }
-        return a.dst < b.dst;
-    });*/
+    }
 
     return result;
 }
@@ -110,7 +129,8 @@ void QueryEngine::get_graph_snapshot(
     bool verbose_profile,
     SnapshotProfile* profile_out,
     RoutingMode routing_mode,
-    const CostModelConfig& cost_model_config) {
+    const CostModelConfig& cost_model_config,
+    bool enable_chunk_header_filter) {
 
     chunk_manager_.notify_round_begin();
     
@@ -286,16 +306,38 @@ void QueryEngine::get_graph_snapshot(
     std::vector<std::pair<int, int>> batches;  // (start_chunk, count)
 
     if (!use_sparse_filter) {
-        for (const auto& meta : windows) {
-            const int chunk_begin = meta.start_chunk;
-            const int chunk_end   = meta.start_chunk + meta.chunk_count;  // 半开区间
-            int cur = chunk_begin;
-            while (cur < chunk_end) {
-                int count = static_cast<int>(
-                    std::min<long long>(static_cast<long long>(scan_buffer_size),
-                                         chunk_end - cur));
-                batches.emplace_back(cur, count);
-                cur += count;
+        if (enable_chunk_header_filter) {
+            // 新增分支：全量扫描也先用每个 chunk 头部的真实
+            // [t_min, t_max) 跟查询区间做一次内存里的重叠判断，
+            // 完全没有交集的 chunk 直接不进入待读批次。
+            // 复用跟稀疏路径完全相同的连续分组规则
+            // （group_candidate_runs 在函数上方已经定义好了），
+            // 只是这里的 candidate_chunks 来自 header 时间范围命中，
+            // 不是来自顶点索引查找。
+            candidate_chunks.clear();
+            for (const auto& meta : windows) {
+                const int chunk_begin = meta.start_chunk;
+                const int chunk_end   = meta.start_chunk + meta.chunk_count;
+                for (int cid = chunk_begin; cid < chunk_end; ++cid) {
+                    ChunkHeader hdr = chunk_manager_.read_header(cid);
+                    if (hdr.t_min < t_end && hdr.t_max >= t_start) {
+                        candidate_chunks.insert(cid);
+                    }
+                }
+            }
+            batches = group_candidate_runs();
+        } else {
+            for (const auto& meta : windows) {
+                const int chunk_begin = meta.start_chunk;
+                const int chunk_end   = meta.start_chunk + meta.chunk_count;
+                int cur = chunk_begin;
+                while (cur < chunk_end) {
+                    int count = static_cast<int>(
+                        std::min<long long>(static_cast<long long>(scan_buffer_size),
+                                             chunk_end - cur));
+                    batches.emplace_back(cur, count);
+                    cur += count;
+                }
             }
         }
     } else {

@@ -109,7 +109,7 @@ std::vector<int> CausalBFDS::compute_ordering(
                     long long t_u = kv.second;
                     for (const auto& e : out_edges[u]) {
                         // 时间单调递增约束：严格大于
-                        // if (e.timestamp <= t_u) continue;
+                        if (e.timestamp <= t_u) continue;
                         if (visited[e.dst]) continue;
                         auto it = next_frontier.find(e.dst);
                         if (it == next_frontier.end() || e.timestamp < it->second) {

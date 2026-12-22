@@ -234,10 +234,15 @@ int ChunkManager::write_single_chunk_(
     // --- 构造 NodeDirectory（写 Body 的过程中顺手建） ---
     // 每个 src 第一次出现时记录 body_offset
     std::vector<NodeDirEntry> dir;
+    int64_t real_t_min = LLONG_MAX;
+    int64_t real_t_max = LLONG_MIN;
     {
         int prev_src = -1;
         int body_idx = 0;
         for (const auto& e : edges) {
+            if (e.timestamp < real_t_min) real_t_min = e.timestamp;
+            if (e.timestamp > real_t_max) real_t_max = e.timestamp;
+
             if (e.src != prev_src) {
                 NodeDirEntry entry{};
                 entry.src_id      = static_cast<int32_t>(e.src);
@@ -264,8 +269,8 @@ int ChunkManager::write_single_chunk_(
     hdr.window_id   = window_id;
     hdr.edge_count  = static_cast<uint32_t>(edges.size());
     hdr.node_count  = static_cast<uint32_t>(dir.size());
-    hdr.t_min       = t_min;
-    hdr.t_max       = t_max;
+    hdr.t_min       = real_t_min;
+    hdr.t_max       = real_t_max;
     hdr.dir_offset  = dir_offset;
     hdr.checksum    = 0;  // 暂时不计算，预留字段
     hdr.reserved    = 0;

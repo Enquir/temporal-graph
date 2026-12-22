@@ -35,6 +35,12 @@ public:
         const VertexSparseIndex& v_index,
         int total_chunks);
 
+    static std::unordered_map<int, double> compute_structural_hotness(
+        const std::vector<int>& indeg,
+        const std::vector<int>& outdeg,
+        const VertexSparseIndex& v_index,
+        int total_chunks);
+
     static void save_structural_hotness(
         const std::unordered_map<int, double>& hs_map,
         int total_chunks,

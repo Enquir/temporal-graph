@@ -174,6 +174,44 @@ std::unordered_map<int, double> ChunkGraphPolicy::compute_structural_hotness(
     return hs_map;
 }
 
+std::unordered_map<int, double> ChunkGraphPolicy::compute_structural_hotness(
+    const std::vector<int>& indeg,
+    const std::vector<int>& outdeg,
+    const VertexSparseIndex& v_index,
+    int total_chunks) {
+
+    int num_vertices = static_cast<int>(outdeg.size());
+    std::vector<double> h_s_vertex(num_vertices, 0.0);
+    for (int i = 0; i < num_vertices; ++i) {
+        double out = outdeg[i] > 0 ? outdeg[i] : 1.0;
+        int in_val = (i < static_cast<int>(indeg.size())) ? indeg[i] : 0;
+        h_s_vertex[i] = static_cast<double>(in_val) / out;
+    }
+
+    std::vector<double> chunk_hs(total_chunks, 0.0);
+    for (int v = 0; v < num_vertices; ++v) {
+        if (outdeg[v] <= 0) continue;
+
+        const auto& records = v_index.all_records(v);
+        double total_out = static_cast<double>(outdeg[v]);
+        double base_hs = h_s_vertex[v];
+
+        for (const auto& rec : records) {
+            if (rec.chunk_id >= 0 && rec.chunk_id < total_chunks && rec.edge_count > 0) {
+                double weight = static_cast<double>(rec.edge_count) / total_out;
+                chunk_hs[rec.chunk_id] += base_hs * weight;
+            }
+        }
+    }
+
+    std::unordered_map<int, double> hs_map;
+    hs_map.reserve(static_cast<size_t>(total_chunks));
+    for (int c = 0; c < total_chunks; ++c) {
+        hs_map[c] = chunk_hs[c];
+    }
+    return hs_map;
+}
+
 void ChunkGraphPolicy::save_structural_hotness(
     const std::unordered_map<int, double>& hs_map,
     int total_chunks,

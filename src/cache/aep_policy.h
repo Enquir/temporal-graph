@@ -43,8 +43,8 @@ private:
 
     int total_chunks_ = 0;
 
-    std::vector<int> cached_list_;
-    std::vector<int> cache_pos_;
+    std::vector<int> heap_;
+    std::vector<int> heap_pos_;
     std::vector<char> in_cache_;
 
     // 本轮累加的活跃边计数
@@ -55,6 +55,15 @@ private:
     // 记录本轮被访问过、但不在缓存中的 chunk，以便轮次结束时同步其最新活跃度
     std::vector<int> touched_chunks_;
     std::vector<char> touched_marks_;
+
+    inline bool higher_evict_priority_(int a, int b) const {
+        int ha = latest_h_cache_[a];
+        int hb = latest_h_cache_[b];
+        if (ha != hb) return ha < hb;
+        return a < b;
+    }
+    void sift_up_(int idx);
+    void sift_down_(int idx);
 
     void finalize_round_();
 

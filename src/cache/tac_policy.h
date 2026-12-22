@@ -94,12 +94,25 @@ private:
     long long total_victim_calls_ = 0;
     long long proximity_scoring_skipped_calls_ = 0;
 
-    std::vector<int> cached_list_;
-    std::vector<int> cache_pos_;
+    // std::vector<int> cached_list_;
+    // std::vector<int> cache_pos_;
+    // std::vector<char> in_cache_;
+    //加了个堆优化
+    std::vector<int> heap_;
+    std::vector<int> heap_pos_;
     std::vector<char> in_cache_;
 
     std::vector<int> proximity_score_;
     std::vector<uint64_t> visited_bitmap_;
+
+    inline bool higher_evict_priority_(int a, int b) const {
+        int sa = proximity_score_[a];
+        int sb = proximity_score_[b];
+        if (sa != sb) return sa < sb;
+        return a < b;
+    }
+    void sift_up_(int idx);
+    void sift_down_(int idx);
 
     std::mutex mtx_;
 };

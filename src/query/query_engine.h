@@ -76,6 +76,8 @@ public:
     std::vector<Edge> get_edges(int u, long long t_start, long long t_end);
     std::vector<int> get_neighbors(int u, long long t_start, long long t_end);
     std::vector<Edge> get_next_active_edges(int u, long long t_current);
+    // 新增独立接口：带时间上界约束的时态扩展，利用 tw_directory_ 进行精确窗口剪枝
+    std::vector<Edge> get_next_active_edges_bounded(int u, long long t_current, long long t_max);
     // Q3：全局时间窗口扫描（流式接口）
     //
     // - active_nodes == nullptr：全量扫描，按 window 顺序批量顺序读取所有 chunk。
@@ -125,7 +127,8 @@ public:
         bool verbose_profile = false,
         SnapshotProfile* profile_out = nullptr,
         RoutingMode routing_mode = RoutingMode::FIXED_THRESHOLD,
-        const CostModelConfig& cost_model_config = CostModelConfig());
+        const CostModelConfig& cost_model_config = CostModelConfig(),
+        bool enable_chunk_header_filter = false);
 
 private:
     ChunkManager& chunk_manager_;

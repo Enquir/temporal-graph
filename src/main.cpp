@@ -3,12 +3,15 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <sstream>
 #include <fstream>
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
 #include <unordered_map>
 #include <unordered_set>
+#include <cstdlib>
+#include <climits>
 
 #include "graph/temporal_graph.h"
 #include "index/time_window_directory.h"
@@ -248,6 +251,135 @@ void run_ingest(const ArgParser& args) {
     std::filesystem::create_directories(index_dir);
     graph.save_id_map((index_dir / "id_map.bin").string());
     save_chunk_structural_hotness(config.storage_dir, graph, engine.vertex_sparse_index(), engine.total_chunks());
+
+    std::cout << "Pure Reorder Algorithm Time: " << engine.get_reorder_time_ms() << " ms\n";
+    std::cout << "Time windows: " << engine.time_window_directory().size() << "\n";
+    std::cout << "Total chunks: " << engine.total_chunks() << "\n";
+    std::cout << "Index records: " << engine.vertex_sparse_index().total_records() << "\n";
+}
+
+
+inline bool parse_edge_line(const std::string& line, long long& src, long long& dst, long long& ts) {
+    if (line.empty() || line[0] == '#') return false;
+    const char* p = line.c_str();
+    char* end = nullptr;
+    src = std::strtoll(p, &end, 10);
+    if (end == p) return false;
+    p = end;
+    dst = std::strtoll(p, &end, 10);
+    if (end == p) return false;
+    p = end;
+    ts = std::strtoll(p, &end, 10);
+    if (end == p) return false;
+    return true;
+}
+
+void run_ingest_stream(const ArgParser& args) {
+    std::string data_path = args.get("--data");
+    if (data_path.empty()) { std::cerr << "Missing --data\n"; return; }
+    size_t stream_batch_size = static_cast<size_t>(std::max(1, args.get_int("--stream-batch-size", 500000)));
+
+    std::ifstream in(data_path);
+    if (!in) {
+        std::cerr << "Failed to open data file: " << data_path << "\n";
+        return;
+    }
+
+    // Pass 1: 流式构建 id_map、统计全局入度/出度与时间范围
+    std::unordered_map<long long, int> id_map;
+    std::vector<long long> new_to_old;
+    std::vector<int> indeg;
+    std::vector<int> outdeg;
+    long long total_edges = 0;
+    long long min_ts = LLONG_MAX;
+    long long max_ts = LLONG_MIN;
+
+    std::string line;
+    long long src_raw = 0, dst_raw = 0, ts = 0;
+    while (std::getline(in, line)) {
+        if (!parse_edge_line(line, src_raw, dst_raw, ts)) continue;
+
+        auto it_src = id_map.find(src_raw);
+        if (it_src == id_map.end()) {
+            int id = static_cast<int>(new_to_old.size());
+            it_src = id_map.emplace(src_raw, id).first;
+            new_to_old.push_back(src_raw);
+            indeg.push_back(0);
+            outdeg.push_back(0);
+        }
+        auto it_dst = id_map.find(dst_raw);
+        if (it_dst == id_map.end()) {
+            int id = static_cast<int>(new_to_old.size());
+            it_dst = id_map.emplace(dst_raw, id).first;
+            new_to_old.push_back(dst_raw);
+            indeg.push_back(0);
+            outdeg.push_back(0);
+        }
+
+        ++outdeg[it_src->second];
+        ++indeg[it_dst->second];
+        if (ts < min_ts) min_ts = ts;
+        if (ts > max_ts) max_ts = ts;
+        ++total_edges;
+    }
+
+    int num_vertices = static_cast<int>(new_to_old.size());
+    if (total_edges == 0) {
+        min_ts = 0;
+        max_ts = 0;
+    }
+
+    std::cout << "Vertices: "    << num_vertices << "\n";
+    std::cout << "Edges: "       << total_edges << "\n";
+    std::cout << "Time range: [" << min_ts << ", " << max_ts << "]\n";
+
+    StorageConfig config = make_config(args);
+    std::cout << "Reorder mode: " << args.get("--reorder", "causal_bfds") << " (stream)\n";
+
+    // Pass 2: 分批流式喂入 StorageEngine（要求输入文件已按时间外排序）
+    StorageEngine engine(config, num_vertices);
+    in.clear();
+    in.seekg(0, std::ios::beg);
+
+    std::vector<Edge> batch;
+    batch.reserve(stream_batch_size);
+    while (std::getline(in, line)) {
+        if (!parse_edge_line(line, src_raw, dst_raw, ts)) continue;
+        batch.push_back({id_map[src_raw], id_map[dst_raw], ts});
+        if (batch.size() >= stream_batch_size) {
+            engine.ingest(batch);
+            batch.clear();
+        }
+    }
+    if (!batch.empty()) {
+        engine.ingest(batch);
+        batch.clear();
+    }
+    engine.flush();
+
+    // 释放 id_map 哈希表内存（保留 new_to_old 写 id_map.bin）
+    { std::unordered_map<long long, int>().swap(id_map); }
+
+    std::filesystem::path index_dir = std::filesystem::path(config.storage_dir) / "index";
+    std::filesystem::create_directories(index_dir);
+    {
+        std::ofstream id_out((index_dir / "id_map.bin").string(), std::ios::binary | std::ios::trunc);
+        if (!id_out) {
+            throw std::runtime_error("Failed to write: " + (index_dir / "id_map.bin").string());
+        }
+        int32_t count = static_cast<int32_t>(new_to_old.size());
+        id_out.write(reinterpret_cast<const char*>(&count), sizeof(int32_t));
+        for (long long raw_id : new_to_old) {
+            int64_t value = static_cast<int64_t>(raw_id);
+            id_out.write(reinterpret_cast<const char*>(&value), sizeof(int64_t));
+        }
+    }
+
+    auto hs_map = ChunkGraphPolicy::compute_structural_hotness(
+        indeg, outdeg, engine.vertex_sparse_index(), engine.total_chunks());
+    ChunkGraphPolicy::save_structural_hotness(
+        hs_map, engine.total_chunks(), (index_dir / "chunk_structural_hotness.bin").string());
+    std::cout << "[ChunkGraph] Structural hotness index saved: " << engine.total_chunks() << " chunks.\n";
 
     std::cout << "Pure Reorder Algorithm Time: " << engine.get_reorder_time_ms() << " ms\n";
     std::cout << "Time windows: " << engine.time_window_directory().size() << "\n";
@@ -581,6 +713,184 @@ std::vector<MultiHopQueryParam> generate_multihop_queries(
     return queries;
 }
 
+// ============================================================
+// 固定查询集合：gen-queries 生成 / --queries-file 读取
+// ============================================================
+//
+// 目的：窗口大小（buffer）扫描实验中，所有 buffer 必须使用完全相同的
+// (起点顶点, 起始时间) 查询序列。原来的 generate_multihop_queries 依赖每个
+// 存储目录自己的窗口划分，buffer 不同则查询集合不同，不满足控制变量。
+//
+// 查询只由原始数据决定，与存储布局无关：
+//   - 顶点 ID 由 TemporalGraph::load_from_file 按首次出现顺序分配，与 ingest
+//     使用的内部 ID 完全一致，不随 buffer / 重排策略变化。
+//   - 把时间序前 runway_fraction 的边按到达序号等分成 num_queries 层，每层
+//     在"有非自环出边的源顶点"中均匀随机取一个，起始时间取该顶点在该层内
+//     首条非自环边的时间戳 - 1，保证任意 Δt>=1 时第一跳必有合法边，不会
+//     因为窗口宽度或 Δt 太小而在第一跳就无边可走。
+//
+// 文件格式：首行 "# num_vertices <n>"，之后每行 "<vertex> <t_start>"。
+ 
+void run_gen_queries(const ArgParser& args) {
+    std::string data_path   = args.get("--data");
+    std::string output_path = args.get("--output");
+    if (data_path.empty() || output_path.empty()) {
+        std::cerr << "Missing --data or --output\n";
+        return;
+    }
+    int num_queries        = args.get_int("--num-queries", 100);
+    int seed               = args.get_int("--seed", 42);
+    double runway_fraction = std::stod(args.get("--runway-fraction", "0.6"));
+
+    int num_vertices = 0;
+    std::mt19937 rng(seed);
+    std::vector<MultiHopQueryParam> queries;
+    queries.reserve(num_queries);
+    if (args.has("--stream")) {
+        std::ifstream in(data_path);
+        if (!in) { std::cerr << "Failed to open data file: " << data_path << "\n"; return; }
+
+        // Pass 1: 映射全部顶点 ID 并统计总边数（要求输入文件已按时间外排序）
+        std::unordered_map<long long, int> id_map;
+        int next_id = 0;
+        size_t total_edges = 0;
+        std::string line;
+        long long src_raw = 0, dst_raw = 0, ts = 0;
+        while (std::getline(in, line)) {
+            if (!parse_edge_line(line, src_raw, dst_raw, ts)) continue;
+            if (id_map.find(src_raw) == id_map.end()) id_map.emplace(src_raw, next_id++);
+            if (id_map.find(dst_raw) == id_map.end()) id_map.emplace(dst_raw, next_id++);
+            ++total_edges;
+        }
+        num_vertices = next_id;
+        const size_t limit = static_cast<size_t>(static_cast<double>(total_edges) * runway_fraction);
+        if (num_queries <= 0 || limit < static_cast<size_t>(num_queries)) {
+            std::cerr << "Invalid --num-queries / --runway-fraction for this dataset\n";
+            return;
+        }
+
+        // Pass 2: 只扫描前 limit 条边，按分层区间 [lo, hi) 流式抽样
+        in.clear();
+        in.seekg(0, std::ios::beg);
+        int q = 0;
+        size_t hi = limit * static_cast<size_t>(q + 1) / static_cast<size_t>(num_queries);
+        size_t edge_idx = 0;
+        std::unordered_map<int, long long> first_ts;
+        std::vector<int> srcs;
+
+        auto flush_stratum = [&]() {
+            if (!srcs.empty()) {
+                std::uniform_int_distribution<size_t> dist(0, srcs.size() - 1);
+                int u = srcs[dist(rng)];
+                queries.push_back({u, first_ts[u] - 1, -1});
+            }
+            first_ts.clear();
+            srcs.clear();
+        };
+
+        while (edge_idx < limit && std::getline(in, line)) {
+            if (!parse_edge_line(line, src_raw, dst_raw, ts)) continue;
+            int u = id_map[src_raw];
+            int v = id_map[dst_raw];
+            if (u != v && first_ts.emplace(u, ts).second) {
+                srcs.push_back(u);
+            }
+            ++edge_idx;
+            if (edge_idx == hi) {
+                flush_stratum();
+                ++q;
+                if (q < num_queries) {
+                    hi = limit * static_cast<size_t>(q + 1) / static_cast<size_t>(num_queries);
+                }
+            }
+        }
+    } else {
+        TemporalGraph graph;
+        graph.load_from_file(data_path);
+        num_vertices = graph.num_vertices();
+        const auto& edges = graph.get_all_edges();
+        const size_t limit = static_cast<size_t>(static_cast<double>(edges.size()) * runway_fraction);
+        if (num_queries <= 0 || limit < static_cast<size_t>(num_queries)) {
+            std::cerr << "Invalid --num-queries / --runway-fraction for this dataset\n";
+            return;
+        }
+
+        for (int q = 0; q < num_queries; ++q) {
+            size_t lo = limit * static_cast<size_t>(q) / static_cast<size_t>(num_queries);
+            size_t hi = limit * static_cast<size_t>(q + 1) / static_cast<size_t>(num_queries);
+
+            std::unordered_map<int, long long> first_ts;
+            std::vector<int> srcs;
+            for (size_t i = lo; i < hi; ++i) {
+                const Edge& e = edges[i];
+                if (e.src == e.dst) continue;
+                if (first_ts.emplace(e.src, e.timestamp).second) srcs.push_back(e.src);
+            }
+            if (srcs.empty()) continue;
+
+            std::uniform_int_distribution<size_t> dist(0, srcs.size() - 1);
+            int u = srcs[dist(rng)];
+            queries.push_back({u, first_ts[u] - 1, -1});
+        }
+    }
+ 
+    std::filesystem::path out_path(output_path);
+    if (!out_path.parent_path().empty()) {
+        std::filesystem::create_directories(out_path.parent_path());
+    }
+    std::ofstream out(output_path, std::ios::trunc);
+    if (!out) { std::cerr << "Failed to write: " << output_path << "\n"; return; }
+    out << "# num_vertices " << num_vertices << "\n";
+    for (const auto& q : queries) out << q.vertex << " " << q.t_start << "\n";
+ 
+    std::cout << "Generated " << queries.size() << " queries (seed=" << seed
+              << ", runway=" << runway_fraction << ", num_vertices=" << num_vertices
+              << ") -> " << output_path << "\n";
+}
+ 
+std::vector<MultiHopQueryParam> load_queries_file(const std::string& path, int expected_num_vertices) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("Failed to open --queries-file: " + path);
+ 
+    std::vector<MultiHopQueryParam> queries;
+    int file_num_vertices = -1;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            std::istringstream iss(line.substr(1));
+            std::string key; int value = 0;
+            if (iss >> key >> value && key == "num_vertices") file_num_vertices = value;
+            continue;
+        }
+        std::istringstream iss(line);
+        int v = 0; long long t = 0;
+        if (!(iss >> v >> t)) continue;
+        if (v < 0 || v >= expected_num_vertices) {
+            throw std::runtime_error("queries file has vertex out of range: " + std::to_string(v));
+        }
+        queries.push_back({v, t, -1});
+    }
+    // 防止把另一个数据集生成的查询文件误用到当前存储上
+    if (file_num_vertices != expected_num_vertices) {
+        throw std::runtime_error("queries file num_vertices (" + std::to_string(file_num_vertices) +
+                                 ") != storage num_vertices (" + std::to_string(expected_num_vertices) + ")");
+    }
+    if (queries.empty()) throw std::runtime_error("queries file is empty: " + path);
+    return queries;
+}
+
+enum class TerminateReason { MAX_HOPS_REACHED, FRONTIER_LIMIT_HIT, NO_MORE_EDGES };
+
+const char* terminate_reason_str(int r) {
+    switch (static_cast<TerminateReason>(r)) {
+        case TerminateReason::MAX_HOPS_REACHED:   return "max_hops_reached";
+        case TerminateReason::FRONTIER_LIMIT_HIT: return "frontier_limit_hit";
+        case TerminateReason::NO_MORE_EDGES:      return "no_more_edges";
+    }
+    return "unknown";
+}
+
 void run_benchmark(const ArgParser& args) {
     std::string data_path = args.get("--data");
     if (data_path.empty()) { std::cerr << "Missing --data\n"; return; }
@@ -833,8 +1143,6 @@ void run_benchmark_query(const ArgParser& args) {
 // chunk_reads/bytes_read 走真实 ChunkManager + LRU，整个多跳过程只 reset_stats() 一次，
 // 统计的是"完成这一整个 K 跳查询"总共读了多少 chunk —— 这才是 CausalBFDS 真正要优化的量。
 
-enum class TerminateReason { MAX_HOPS_REACHED, FRONTIER_LIMIT_HIT, NO_MORE_EDGES };
-
 struct MultiHopResult {
     long long chunk_reads;
     long long bytes_read;
@@ -842,13 +1150,16 @@ struct MultiHopResult {
     long long data_load_us;
     int hops_completed;
     int nodes_visited;
+    int effective_hops;  // 实际扩展的跳数
     TerminateReason terminate_reason;
 };
 
 MultiHopResult run_multihop_query(
     QueryEngine& query, ChunkManager& cm,
     int src, long long t_start, int max_hops,
-    int max_frontier_size /* 安全阀，防止 hub 节点在几跳内炸穿全图 */)
+    int max_frontier_size, /* 安全阀，防止 hub 节点在几跳内炸穿全图 */
+    long long max_delta_t = 0 /* 可选限制，若 t_next - t_start > max_delta_t 则不再扩展下一跳 */
+)
 {
     cm.reset_stats();  // 整个多跳查询只清一次，累积统计才有意义
 
@@ -859,12 +1170,22 @@ MultiHopResult run_multihop_query(
     long long total_retrieval_us = 0; 
     auto t0 = std::chrono::high_resolution_clock::now();
 
+    int effective_hops = 0;  // 实际扩展的跳数（可能因为 frontier 为空而提前终止）
+    bool frontier_hit = false;
+
     for (; hop < max_hops && !frontier.empty(); ++hop) {
         std::unordered_map<int, long long> next_frontier;
         for (const auto& [u, t_u] : frontier) {
             // 复用已经改好的、走真实磁盘的 get_next_active_edges
             auto get_start = std::chrono::high_resolution_clock::now();
-            auto edges = query.get_next_active_edges(u, t_u);
+            // auto edges = query.get_next_active_edges(u, t_u);
+            std::vector<Edge> edges;
+            if (max_delta_t > 0) {
+                long long t_max = t_u + max_delta_t;
+                edges = query.get_next_active_edges_bounded(u, t_u, t_max);
+            } else {
+                edges = query.get_next_active_edges(u, t_u);
+            }
             auto get_end = std::chrono::high_resolution_clock::now();
             total_retrieval_us += std::chrono::duration_cast<std::chrono::microseconds>(get_end - get_start).count();
             for (const auto& e : edges) {
@@ -875,10 +1196,15 @@ MultiHopResult run_multihop_query(
                 }
             }
         }
+        const bool expanded = !next_frontier.empty();
+        if (expanded) effective_hops++;
         for (const auto& [v, t] : next_frontier) visited.insert(v);
         frontier.swap(next_frontier);
 
-        if ((int)visited.size() > max_frontier_size) break;  // 安全阀触发，提前停止
+        if ((int)visited.size() > max_frontier_size) {
+            frontier_hit = true;
+            break;  // 安全阀触发，提前停止
+        }
     }
     auto t1 = std::chrono::high_resolution_clock::now();
 
@@ -886,6 +1212,11 @@ MultiHopResult run_multihop_query(
     res.chunk_reads    = cm.total_chunk_reads();
     res.bytes_read      = static_cast<long long>(cm.total_bytes_read());
     res.hops_completed  = hop;
+    res.effective_hops  = effective_hops;  // 实际扩展的跳数
+    if (frontier_hit)                                       res.terminate_reason = TerminateReason::FRONTIER_LIMIT_HIT;
+    else if (frontier.empty() && effective_hops < max_hops) res.terminate_reason = TerminateReason::NO_MORE_EDGES;
+    else                                                    res.terminate_reason = TerminateReason::MAX_HOPS_REACHED;
+
     res.nodes_visited   = static_cast<int>(visited.size());
     res.elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
     res.data_load_us    = total_retrieval_us;
@@ -904,9 +1235,15 @@ void run_benchmark_multihop(const ArgParser& args) {
     int max_hops            = args.get_int("--max-hops", 4);
     int max_frontier_size   = args.get_int("--max-frontier-size", 200000);
     double runway_fraction  = std::stod(args.get("--runway-fraction", "0.6"));
+    long long max_delta_t     = args.get_ll("--max-delta-t", 0); // 可选限制，若 t_next - t_start > max_delta_t 则不再扩展下一跳
     std::string output_path = args.get("--output", "results/benchmark_multihop.csv");
     // label：方便脚本区分是哪个策略/哪次跑的，不传就用 storage_dir 当标签
     std::string label       = args.get("--label", storage_dir);
+    // 固定查询集合：由 gen-queries 生成，所有 buffer/布局共用同一份文件（不传则沿用旧的按窗口随机生成）
+    std::string queries_file     = args.get("--queries-file", "");
+    // 逐查询输出：用于核对不同 buffer 下同一查询的 nodes_visited 是否一致，以及做配对比较
+    std::string per_query_output = args.get("--per-query-output", "");
+
 
     StorageMeta meta;
     try {
@@ -934,18 +1271,43 @@ void run_benchmark_multihop(const ArgParser& args) {
     std::mt19937 rng(seed);
     std::vector<MultiHopQueryParam> queries;
     try {
-        queries = generate_multihop_queries(v_index, tw_dir, num_queries, runway_fraction, rng);
+        if (!queries_file.empty()) {
+            queries = load_queries_file(queries_file, meta.num_vertices);
+            std::cout << "Loaded " << queries.size() << " fixed queries from " << queries_file << "\n";
+        } else {
+            queries = generate_multihop_queries(v_index, tw_dir, num_queries, runway_fraction, rng);
+        }
     } catch (const std::exception& e) {
-        std::cerr << "generate_multihop_queries failed: " << e.what()
-                  << "  (试试调低 --runway-fraction)\n";
+        std::cerr << "query generation/loading failed: " << e.what()
+                  << "  (旧模式可试试调低 --runway-fraction)\n";
         return;
     }
 
     long long sum_chunk_reads = 0, sum_bytes_read = 0, sum_hops = 0, sum_nodes = 0,sum_elapsed_us = 0, sum_data_load_us = 0;
     int cnt_max_hops = 0, cnt_frontier = 0, cnt_no_edges = 0;
 
+    std::ofstream pq;
+    if (!per_query_output.empty()) {
+        std::filesystem::path pq_path(per_query_output);
+        if (!pq_path.parent_path().empty()) std::filesystem::create_directories(pq_path.parent_path());
+        const bool pq_header = !std::filesystem::exists(per_query_output);
+        pq.open(per_query_output, std::ios::app);
+        if (pq_header) {
+            pq << "label,qid,vertex,t_start,max_hops,max_delta_t,effective_hops,nodes_visited,"
+                  "chunk_reads,bytes_read,elapsed_us,data_load_us,terminate_reason\n";
+        }
+    }
+    size_t qid = 0;
+ 
     for (const auto& q : queries) {
-        auto r = run_multihop_query(query, cm, q.vertex, q.t_start, max_hops, max_frontier_size);
+        auto r = run_multihop_query(query, cm, q.vertex, q.t_start, max_hops, max_frontier_size, max_delta_t);
+        if (pq.is_open()) {
+            pq << label << "," << qid << "," << q.vertex << "," << q.t_start << ","
+               << max_hops << "," << max_delta_t << "," << r.effective_hops << "," << r.nodes_visited << ","
+               << r.chunk_reads << "," << r.bytes_read << "," << r.elapsed_us << "," << r.data_load_us << ","
+               << terminate_reason_str(static_cast<int>(r.terminate_reason)) << "\n";
+        }
+        ++qid;
         sum_chunk_reads += r.chunk_reads;
         sum_bytes_read  += r.bytes_read;
         sum_hops        += r.hops_completed;
@@ -958,6 +1320,7 @@ void run_benchmark_multihop(const ArgParser& args) {
             case TerminateReason::NO_MORE_EDGES:      ++cnt_no_edges; break;
         }
     }
+
 
     int n = static_cast<int>(queries.size());
     double avg_chunk_reads = n ? double(sum_chunk_reads) / n : 0.0;
@@ -1076,6 +1439,7 @@ void run_benchmark_snapshot(const ArgParser& args) {
     // --- 实验(a)专用参数：双缓冲预取 ablation ---
     // enable_prefetch=0 时走 query_engine 里新加的严格串行分支，其余行为不变。
     bool enable_prefetch = args.get_int("--enable-prefetch", 1) != 0;
+    // bool enable_chunk_header_filter = args.get_int("--enable-chunk-header-filter", 0) != 0;
     // work_per_edge：每条边在 callback 里重复做多少次乘加，模拟下游消费者
     // （比如 PageRank 单轮更新 score[dst] += score[src]/outdeg[src]）的处理成本。
     // 默认 0 = 保持原来的 no-op 行为（(b) 实验只关心 chunk_reads，不需要模拟计算量）。
@@ -1204,7 +1568,8 @@ void run_benchmark_snapshot(const ArgParser& args) {
         verbose_profile,
         &profile,
         routing_mode,
-        cost_model_config);
+        cost_model_config,
+        true/*enable_chunk_header_filter*/);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::high_resolution_clock::now() - t0).count();
  
@@ -1323,6 +1688,7 @@ void run_benchmark_snapshot_multiround(const ArgParser& args) {
     std::string label        = args.get("--label", storage_dir);
     std::string output_path  = args.get("--output", "results/q3_multiround.csv");
     bool enable_prefetch      = args.get_int("--enable-prefetch", 1) != 0;
+    bool enable_chunk_header_filter = args.get_int("--enable-chunk-header-filter", 0) != 0;
     bool verbose_profile      = args.get_int("--verbose-profile", 0) != 0;
     std::string cache_policy_name = args.get("--cache-policy", "lru");
     int  tac_sample_step = args.get_int("--tac-sample-step", 256);
@@ -1440,7 +1806,8 @@ void run_benchmark_snapshot_multiround(const ArgParser& args) {
             verbose_profile,
             &profile,
             routing_mode,
-            cost_model_config);
+            cost_model_config,
+            enable_chunk_header_filter);
         auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::high_resolution_clock::now() - t0).count();
 
@@ -1575,6 +1942,59 @@ void run_export_edges(const ArgParser& args) {
               << "  t_start=" << t_start << "  t_end=" << t_end << "\n";
 }
 
+void run_pick_sssp_source(const ArgParser& args) {
+    std::string storage_dir = args.get("--storage-dir", "storage_files");
+    long long t_start = args.get_ll("--t-start", 0);
+    long long t_end   = args.get_ll("--t-end", 0);
+
+    if (t_end <= t_start) {
+        std::cerr << "Missing or invalid --t-start/--t-end (require t_end > t_start)\n";
+        return;
+    }
+
+    StorageMeta meta;
+    try {
+        meta.load(index_path(storage_dir, "storage_meta.bin"));
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to load meta: " << e.what() << "\n"; return;
+    }
+
+    TimeWindowDirectory tw_dir;
+    VertexSparseIndex v_index;
+    try {
+        tw_dir.load(index_path(storage_dir, "time_window_directory.bin"));
+        v_index.load(index_path(storage_dir, "vertex_sparse_index.bin"));
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to load index: " << e.what() << "\n"; return;
+    }
+
+    ChunkManager cm(storage_dir, meta.edges_per_chunk, false, 0);
+    QueryEngine query(cm, tw_dir, v_index, meta.num_vertices);
+
+    std::vector<int> outdeg(std::max(0, meta.num_vertices), 0);
+    query.get_graph_snapshot(
+        t_start, t_end,
+        [&](const std::vector<Edge>& batch) {
+            for (const auto& e : batch) {
+                if (e.src >= 0 && e.src < meta.num_vertices) {
+                    ++outdeg[e.src];
+                }
+            }
+        },
+        nullptr, 0.3f, 64, true, false, nullptr,
+        RoutingMode::FIXED_THRESHOLD, CostModelConfig(), true);
+
+    int best_u = -1;
+    int best_deg = 0;
+    for (int u = 0; u < meta.num_vertices; ++u) {
+        if (outdeg[u] > best_deg) {
+            best_deg = outdeg[u];
+            best_u = u;
+        }
+    }
+    std::cout << "SSSP_SOURCE " << best_u << " " << best_deg << "\n";
+}
+
 // ============================================================
 // benchmark-q3-online 模式：真在线端到端算法驱动（PageRank / SSSP）
 // ============================================================
@@ -1618,6 +2038,7 @@ void run_benchmark_q3_online(const ArgParser& args) {
     size_t scan_buffer_size   = static_cast<size_t>(args.get_int("--scan-buffer-size", 64));
     float density_threshold   = static_cast<float>(std::stod(args.get("--density-threshold", "0.3")));
     bool enable_prefetch      = args.get_int("--enable-prefetch", 1) != 0;
+    // bool enable_chunk_header_filter = args.get_int("--enable-chunk-header-filter", 0) != 0;默认开启算了
     std::string label         = args.get("--label", storage_dir);
     std::string output_path   = args.get("--output", "results/q3_online.csv");
     int max_rounds            = args.get_int("--max-rounds", 50);
@@ -1712,15 +2133,13 @@ void run_benchmark_q3_online(const ArgParser& args) {
     }
 
     auto emit_row = [&](int round, bool is_setup, size_t active_count, long long edges_scanned,
-                         long long us, long long chunk_reads, long long cache_hits,
+                         long long us, long long storage_retrieval_us,
+                         long long chunk_reads, long long cache_hits,
                          long long bytes_read, const SnapshotProfile& profile,
                          long long policy_victim_select_us, long long policy_active_stats_us) {
         double density = (meta.num_vertices > 0)
             ? static_cast<double>(active_count) / static_cast<double>(meta.num_vertices)
             : 0.0;
-        
-        // 存储检索用时 = 总耗时 - 算法纯计算耗时 (保底 >= 0)
-        long long storage_retrieval_us = std::max(0LL, us - static_cast<long long>(profile.callback_total_us));
 
         out << label << "," << algorithm << "," << round << "," << (is_setup ? 1 : 0) << ","
             << active_count << "," << meta.num_vertices << "," << density << ","
@@ -1748,19 +2167,54 @@ void run_benchmark_q3_online(const ArgParser& args) {
         out.flush();
     };
 
+    // ---- 可选：Setup 全量扫描（如 PageRank 统计各顶点出度）----
+    // 使用独立临时 ChunkManager（cache_size=0），避免污染正式轮次的冷启动缓存状态
+    if (algo->needs_setup_scan()) {
+        ChunkManager setup_cm(storage_dir, meta.edges_per_chunk, false, 0);
+        QueryEngine setup_query(setup_cm, tw_dir, v_index, meta.num_vertices);
+        SnapshotProfile setup_profile;
+        long long setup_edges = 0;
+
+        auto st0 = std::chrono::high_resolution_clock::now();
+        setup_query.get_graph_snapshot(
+            t_start, t_end,
+            [&](const std::vector<Edge>& batch) {
+                setup_edges += static_cast<long long>(batch.size());
+                algo->on_setup_batch(batch);
+            },
+            nullptr, density_threshold, scan_buffer_size, enable_prefetch, true /* verbose_profile */, &setup_profile,
+            routing_mode, cost_model_config, true /* enable_chunk_header_filter */);
+        auto setup_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::high_resolution_clock::now() - st0).count();
+
+        long long setup_reads   = setup_cm.total_chunk_reads();
+        long long setup_hits    = setup_cm.cache_hits();
+        long long setup_bytes   = static_cast<long long>(setup_cm.total_bytes_read());
+        long long setup_stor_us = std::max(0LL, setup_us - static_cast<long long>(setup_profile.callback_total_us));
+
+        std::cout << "  [setup_scan] chunk_reads=" << setup_reads
+                  << " bytes_read=" << setup_bytes
+                  << " storage_us=" << setup_stor_us
+                  << " total_us=" << setup_us << "\n";
+
+        emit_row(-1, true, meta.num_vertices, setup_edges, setup_us, setup_stor_us,
+                 setup_reads, setup_hits, setup_bytes, setup_profile, 0, 0);
+    }
+
     // ---- 正式轮次 ----
     std::vector<int> active = algo->initial_active_nodes();
     int round = 0;
     while (!active.empty() && round < max_rounds) {
-        algo->begin_round(active);
-        std::unordered_set<int> active_set(active.begin(), active.end());
-
+        size_t active_count = active.size();
         cm.reset_stats();
         long long edges_scanned = 0;
         SnapshotProfile profile;
+
         auto t0 = std::chrono::high_resolution_clock::now();
-        
-        // 注意：第 7 个参数传入 true，显式开启 verbose_profile 细粒度分段计时！
+        algo->begin_round(active);
+        std::unordered_set<int> active_set(active.begin(), active.end());
+
+        auto snap_t0 = std::chrono::high_resolution_clock::now();
         query.get_graph_snapshot(
             t_start, t_end,
             [&](const std::vector<Edge>& batch) {
@@ -1768,39 +2222,36 @@ void run_benchmark_q3_online(const ArgParser& args) {
                 algo->on_batch(batch, active_set);
             },
             &active, density_threshold, scan_buffer_size, enable_prefetch, true /* verbose_profile */, &profile,
-            routing_mode, cost_model_config);
-            
-        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::high_resolution_clock::now() - t0).count();
+            routing_mode, cost_model_config, true/*enable_chunk_header_filter*/);
+        auto snap_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::high_resolution_clock::now() - snap_t0).count();
 
         long long chunk_reads = cm.total_chunk_reads();
         long long cache_hits  = cm.cache_hits();
         long long bytes_read  = static_cast<long long>(cm.total_bytes_read());
-        long long storage_us  = std::max(0LL, us - static_cast<long long>(profile.callback_total_us));
 
-        // 260822 新增：读取本轮 select_victim()/on_active_stats() 各自的
-        // 累计耗时，随后立即 reset，保证下一轮读到的是"仅本轮"的增量，
-        // 而不是从进程启动开始的累计值——这样每一行 CSV 才能和同一行的
-        // chunk_reads/wait_total_us 直接对应，逐轮比较。
-        // LRU/FIFO 走的是 CachePolicy 基类的默认实现，恒为 0，这里不需要
-        // 对策略类型做任何判断。
+        active = algo->finalize_round();
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::high_resolution_clock::now() - t0).count();
+
+        long long storage_us = std::max(0LL, snap_us - static_cast<long long>(profile.callback_total_us));
+
         long long policy_victim_us = cache_policy->diag_victim_select_us();
         long long policy_active_us = cache_policy->diag_active_stats_us();
         cache_policy->diag_reset_timers();
 
-        std::cout << "  [round " << round << "] active=" << active.size()
+        std::cout << "  [round " << round << "] active=" << active_count
                   << " chunk_reads=" << chunk_reads << " cache_hits=" << cache_hits
-                  << " bytes_read=" << bytes_read 
+                  << " bytes_read=" << bytes_read
                   << " storage_us=" << storage_us
                   << " policy_victim_us=" << policy_victim_us
                   << " policy_active_us=" << policy_active_us
                   << " total_us=" << us << "\n";
 
-        emit_row(round, false, active.size(), edges_scanned, us,
+        emit_row(round, false, active_count, edges_scanned, us, storage_us,
                  chunk_reads, cache_hits, bytes_read, profile,
                  policy_victim_us, policy_active_us);
 
-        active = algo->finalize_round();
         ++round;
     }
 
@@ -1821,6 +2272,7 @@ int main(int argc, char** argv) {
     ArgParser args(argc - 2, argv + 2);
 
     if      (command == "ingest")    run_ingest(args);
+    else if (command == "ingest-stream") run_ingest_stream(args);
     else if (command == "test-delete") run_test_delete(args);
     else if (command == "query")     run_query(args);
     else if (command == "benchmark") run_benchmark(args);
@@ -1830,6 +2282,8 @@ int main(int argc, char** argv) {
     else if (command == "benchmark-snapshot-multiround") run_benchmark_snapshot_multiround(args);
     else if (command == "benchmark-q3-online") run_benchmark_q3_online(args);
     else if (command == "export-edges") run_export_edges(args);
+    else if (command == "pick-sssp-source") run_pick_sssp_source(args);
+    else if (command == "gen-queries") run_gen_queries(args);
     else { print_usage(); return 1; }
 
     return 0;

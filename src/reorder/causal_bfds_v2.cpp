@@ -266,6 +266,8 @@ std::vector<int> CausalBFDS_V2::compute_ordering_persistent(
     int num_vertices,
     long long window_t_start)
 {
+
+    // printf(">>> [DEBUG] CausalBFDS_V2::compute_ordering CALLED, use_local_sort=%d <<<\n", use_local_sort_);
     std::vector<int> ordering(num_vertices, -1);
     if (num_vertices <= 0 || window_edges.empty()) return ordering;
 
@@ -323,7 +325,7 @@ std::vector<int> CausalBFDS_V2::compute_ordering_persistent(
     }
     if (present_nodes.empty()) return ordering;
 
-    // 用于 BFS 根节点选择的排序规则：先按当前出度降序，再按 current_score 降序
+    // 用于 BFS 根节点选择的排序规则：先按当前出度降序，再按 current_score 降序【这个不要了】
     auto root_cmp = [&](int a, int b) {
         if (current_out_degree[a] != current_out_degree[b]) {
             return current_out_degree[a] > current_out_degree[b];
@@ -341,7 +343,7 @@ std::vector<int> CausalBFDS_V2::compute_ordering_persistent(
         }
         return a < b;
     };
-    std::sort(present_nodes.begin(), present_nodes.end(), root_cmp);
+    std::sort(present_nodes.begin(), present_nodes.end(), score_cmp);
 
     std::vector<char> visited(num_vertices, 0);
     std::vector<int>  sequence;

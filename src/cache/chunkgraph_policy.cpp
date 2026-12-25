@@ -33,7 +33,12 @@ ChunkGraphPolicy::ChunkGraphPolicy(const std::unordered_map<int, double>& chunk_
       total_chunks_(std::max(1, total_chunks)),
       hs_vec_(total_chunks_, 0.0),
       hd_vec_(total_chunks_, 0.0),
-      queue_pos_(total_chunks_),
+      cap_(4096),
+      next_slot_(0),
+      live_count_(0),
+      slot_of_(total_chunks_, -1),
+      slot_to_chunk_(cap_, -1),
+      tree_(2 * cap_, kInfHotness),
       in_cache_(total_chunks_, 0),
       cached_total_hotness_(0.0) {
     for (const auto& kv : chunk_structural_hotness) {
@@ -43,33 +48,94 @@ ChunkGraphPolicy::ChunkGraphPolicy(const std::unordered_map<int, double>& chunk_
     }
 }
 
+void ChunkGraphPolicy::update_leaf_(int slot, double val) {
+    int pos = cap_ + slot;
+    tree_[pos] = val;
+    for (pos >>= 1; pos >= 1; pos >>= 1) {
+        tree_[pos] = std::min(tree_[pos << 1], tree_[(pos << 1) | 1]);
+    }
+}
+
+void ChunkGraphPolicy::compact_and_maybe_grow_() {
+    std::vector<int> live;
+    live.reserve(static_cast<size_t>(live_count_));
+    for (int s = 0; s < next_slot_; ++s) {
+        int cid = slot_to_chunk_[s];
+        if (cid != -1) {
+            live.push_back(cid);
+        }
+    }
+    while (static_cast<int>(live.size()) * 2 >= cap_) {
+        cap_ <<= 1;
+    }
+
+    slot_to_chunk_.assign(cap_, -1);
+    tree_.assign(2 * cap_, kInfHotness);
+
+    next_slot_ = static_cast<int>(live.size());
+    live_count_ = next_slot_;
+    for (int s = 0; s < next_slot_; ++s) {
+        int cid = live[s];
+        slot_of_[cid] = s;
+        slot_to_chunk_[s] = cid;
+        tree_[cap_ + s] = current_hotness_(cid);
+    }
+    for (int i = cap_ - 1; i >= 1; --i) {
+        tree_[i] = std::min(tree_[i << 1], tree_[(i << 1) | 1]);
+    }
+}
+
 void ChunkGraphPolicy::on_round_begin() {
     std::lock_guard<std::mutex> lock(mtx_);
     for (int i = 0; i < total_chunks_; ++i) {
         hd_vec_[i] *= 0.5;
     }
-    // 每轮开始时快速重算一次总热度（单轮仅执行一次）
     cached_total_hotness_ = 0.0;
-    for (int cid : fifo_queue_) {
-        cached_total_hotness_ += current_hotness_(cid);
+    for (int s = 0; s < next_slot_; ++s) {
+        int cid = slot_to_chunk_[s];
+        if (cid != -1) {
+            double h = current_hotness_(cid);
+            cached_total_hotness_ += h;
+            tree_[cap_ + s] = h;
+        } else {
+            tree_[cap_ + s] = kInfHotness;
+        }
+    }
+    for (int s = next_slot_; s < cap_; ++s) {
+        tree_[cap_ + s] = kInfHotness;
+    }
+    for (int i = cap_ - 1; i >= 1; --i) {
+        tree_[i] = std::min(tree_[i << 1], tree_[(i << 1) | 1]);
     }
 }
 
 void ChunkGraphPolicy::on_chunk_loaded(int chunk_id) {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (chunk_id < 0 || chunk_id >= total_chunks_) return;
     if (!in_cache_[chunk_id]) {
+        if (next_slot_ >= cap_) {
+            compact_and_maybe_grow_();
+        }
         in_cache_[chunk_id] = 1;
-        fifo_queue_.push_back(chunk_id);
-        queue_pos_[chunk_id] = --fifo_queue_.end();
+        int slot = next_slot_++;
+        slot_of_[chunk_id] = slot;
+        slot_to_chunk_[slot] = chunk_id;
+        ++live_count_;
         hd_vec_[chunk_id] += 1.0;
-        cached_total_hotness_ += current_hotness_(chunk_id);
+        double h = current_hotness_(chunk_id);
+        cached_total_hotness_ += h;
+        update_leaf_(slot, h);
     }
 }
 
 void ChunkGraphPolicy::on_chunk_hit(int chunk_id) {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (chunk_id < 0 || chunk_id >= total_chunks_) return;
     hd_vec_[chunk_id] += 1.0;
-    cached_total_hotness_ += (1.0 - alpha_) * 1.0;
+    if (in_cache_[chunk_id]) {
+        cached_total_hotness_ += (1.0 - alpha_) * 1.0;
+        update_leaf_(slot_of_[chunk_id], current_hotness_(chunk_id));
+    }
 }
 
 void ChunkGraphPolicy::on_active_stats(int chunk_id, const std::vector<Edge>& active_edges) {
@@ -79,40 +145,48 @@ void ChunkGraphPolicy::on_active_stats(int chunk_id, const std::vector<Edge>& ac
         hd_vec_[chunk_id] += delta;
         if (in_cache_[chunk_id]) {
             cached_total_hotness_ += (1.0 - alpha_) * delta;
+            update_leaf_(slot_of_[chunk_id], current_hotness_(chunk_id));
         }
     }
 }
 
 void ChunkGraphPolicy::on_chunk_evicted(int chunk_id) {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (chunk_id < 0 || chunk_id >= total_chunks_) return;
     if (in_cache_[chunk_id]) {
         in_cache_[chunk_id] = 0;
         cached_total_hotness_ -= current_hotness_(chunk_id);
         if (cached_total_hotness_ < 0.0) cached_total_hotness_ = 0.0;
-        fifo_queue_.erase(queue_pos_[chunk_id]);
+        int slot = slot_of_[chunk_id];
+        slot_of_[chunk_id] = -1;
+        slot_to_chunk_[slot] = -1;
+        --live_count_;
+        update_leaf_(slot, kInfHotness);
     }
 }
 
 int ChunkGraphPolicy::select_victim() {
     ScopedUsAccumulator timer(victim_select_us_);
     std::lock_guard<std::mutex> lock(mtx_);
-    
-    if (fifo_queue_.empty()) {
+
+    if (live_count_ <= 0) {
         return -1;
     }
 
-    // 1. O(1) 立即求出平均阈值 theta（省掉 1024 次求和遍历）
-    double theta = cached_total_hotness_ / static_cast<double>(fifo_queue_.size());
-
-    // 2. 从队首顺序扫描，找到第一个低于平均值的 Chunk 淘汰（通常扫描前几个即命中）
-    for (int chunk_id : fifo_queue_) {
-        if (current_hotness_(chunk_id) < theta) {
-            return chunk_id; 
+    double theta = cached_total_hotness_ / static_cast<double>(live_count_);
+    int idx = 1;
+    if (tree_[1] < theta) {
+        while (idx < cap_) {
+            int left = idx << 1;
+            idx = (tree_[left] < theta) ? left : (left | 1);
+        }
+    } else {
+        while (idx < cap_) {
+            int left = idx << 1;
+            idx = (tree_[left] < kInfHotness) ? left : (left | 1);
         }
     }
-
-    // 3. 兜底淘汰队首
-    return fifo_queue_.front();
+    return slot_to_chunk_[idx - cap_];
 }
 
 std::unordered_map<int, double> ChunkGraphPolicy::compute_structural_hotness(

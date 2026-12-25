@@ -5,6 +5,7 @@
 #include <list>
 #include <mutex>
 #include <atomic>
+#include <limits>
 #include <unordered_map>
 #include "cache/cache_policy.h"
 #include "index/vertex_sparse_index.h"
@@ -51,15 +52,21 @@ public:
         int total_chunks);
 
 private:
+    static constexpr double kInfHotness = std::numeric_limits<double>::infinity();
+
     double alpha_;
     int total_chunks_;
 
-    std::vector<double> hs_vec_; 
-    std::vector<double> hd_vec_; 
+    std::vector<double> hs_vec_;
+    std::vector<double> hd_vec_;
 
-    std::list<int> fifo_queue_;
-    std::vector<std::list<int>::iterator> queue_pos_;
-    std::vector<char> in_cache_; 
+    int cap_ = 4096;
+    int next_slot_ = 0;
+    int live_count_ = 0;
+    std::vector<int> slot_of_;
+    std::vector<int> slot_to_chunk_;
+    std::vector<double> tree_;
+    std::vector<char> in_cache_;
 
     double cached_total_hotness_ = 0.0;
 
@@ -68,5 +75,8 @@ private:
     inline double current_hotness_(int chunk_id) const {
         return alpha_ * hs_vec_[chunk_id] + (1.0 - alpha_) * hd_vec_[chunk_id];
     }
+    void update_leaf_(int slot, double val);
+    void compact_and_maybe_grow_();
+
     std::mutex mtx_;
 };
